@@ -46,7 +46,7 @@ public class AssessmentController {
     }
 
     @PostMapping("/{id}/submit")
-    public ApiResponse<SubmitAssessmentResponse> submit(@PathVariable Long id, @RequestBody SubmitAssessmentRequest req, Authentication authentication) {
+    public ApiResponse<SubmitAssessmentResponse> submit(@PathVariable Long id, @Valid @RequestBody SubmitAssessmentRequest req, Authentication authentication) {
         Long userId = getCurrentUserId(authentication);
         if (userId == null) return ApiResponse.error("Unauthenticated");
         SubmitAssessmentResponse resp = assessmentService.submitAssessment(userId, id, req);

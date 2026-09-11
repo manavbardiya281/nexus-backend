@@ -120,7 +120,16 @@ public class AssessmentService {
 
         // Use persisted selected questions
         List<AssessmentQuestionSelection> selections = selectionRepo.findByAssessment(assessment);
+        if (selections.isEmpty()) throw new ApiException("No questions selected for this assessment", HttpStatus.BAD_REQUEST);
+
         Map<Long, AssessmentQuestion> questionMap = selections.stream().map(AssessmentQuestionSelection::getQuestion).collect(Collectors.toMap(AssessmentQuestion::getId, q -> q));
+
+        // Validate that submitted answers match the selection
+        Set<Long> selectedIds = questionMap.keySet();
+        Set<Long> submittedIds = req.getAnswers().stream().map(a -> a.getQuestionId()).collect(Collectors.toSet());
+        if (submittedIds.size() != selectedIds.size() || !selectedIds.equals(submittedIds)) {
+            throw new ApiException("Submitted answers do not match the assessment questions", HttpStatus.BAD_REQUEST);
+        }
 
         int total = assessment.getTotalQuestions() == null ? req.getAnswers().size() : assessment.getTotalQuestions();
         int correct = 0;
@@ -130,7 +139,7 @@ public class AssessmentService {
         List<AssessmentAnswer> savedAnswers = new ArrayList<>();
         for (SubmitAssessmentRequest.Answer a : req.getAnswers()) {
             AssessmentQuestion q = questionMap.get(a.getQuestionId());
-            if (q == null) continue; // ignore unknown or unselected question ids
+            if (q == null) continue; // should not happen due to validation above
             boolean isCorrect = q.getCorrectOption() != null && q.getCorrectOption().equalsIgnoreCase(a.getAnswer());
             if (isCorrect) correct++;
 
