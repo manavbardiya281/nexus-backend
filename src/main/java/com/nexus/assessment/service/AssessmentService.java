@@ -3,8 +3,10 @@ package com.nexus.assessment.service;
 import com.nexus.assessment.entity.Assessment;
 import com.nexus.assessment.entity.AssessmentAnswer;
 import com.nexus.assessment.entity.AssessmentQuestion;
+import com.nexus.assessment.entity.AssessmentQuestionSelection;
 import com.nexus.assessment.repository.AssessmentAnswerRepository;
 import com.nexus.assessment.repository.AssessmentQuestionRepository;
+import com.nexus.assessment.repository.AssessmentQuestionSelectionRepository;
 import com.nexus.assessment.repository.AssessmentRepository;
 import com.nexus.assessment.dto.*;
 import com.nexus.common.exception.ApiException;
@@ -16,6 +18,7 @@ import com.nexus.repository.SkillRepository;
 import com.nexus.repository.TechnologyRepository;
 import com.nexus.repository.UserRepository;
 import com.nexus.repository.UserSkillRepository;
+import com.nexus.ai.AiOrchestrator;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,25 +33,31 @@ public class AssessmentService {
     private final AssessmentRepository assessmentRepo;
     private final AssessmentQuestionRepository questionRepo;
     private final AssessmentAnswerRepository answerRepo;
+    private final AssessmentQuestionSelectionRepository selectionRepo;
     private final UserRepository userRepo;
     private final TechnologyRepository techRepo;
     private final UserSkillRepository userSkillRepo;
     private final SkillRepository skillRepo;
+    private final AiOrchestrator aiOrchestrator;
 
     public AssessmentService(AssessmentRepository assessmentRepo,
                              AssessmentQuestionRepository questionRepo,
                              AssessmentAnswerRepository answerRepo,
+                             AssessmentQuestionSelectionRepository selectionRepo,
                              UserRepository userRepo,
                              TechnologyRepository techRepo,
                              UserSkillRepository userSkillRepo,
-                             SkillRepository skillRepo) {
+                             SkillRepository skillRepo,
+                             AiOrchestrator aiOrchestrator) {
         this.assessmentRepo = assessmentRepo;
         this.questionRepo = questionRepo;
         this.answerRepo = answerRepo;
+        this.selectionRepo = selectionRepo;
         this.userRepo = userRepo;
         this.techRepo = techRepo;
         this.userSkillRepo = userSkillRepo;
         this.skillRepo = skillRepo;
+        this.aiOrchestrator = aiOrchestrator;
     }
 
     public StartAssessmentResponse startAssessment(Long userId, StartAssessmentRequest req) {
@@ -70,7 +79,18 @@ public class AssessmentService {
                 .build();
         assessment = assessmentRepo.save(assessment);
 
-        // For now we do not persist which questions were selected. We expose questions when requested.
+        // Persist selected questions for this assessment so subsequent calls return the same set.
+        List<AssessmentQuestion> chosen = pool.stream().limit(total).collect(Collectors.toList());
+        List<AssessmentQuestionSelection> selections = new ArrayList<>();
+        for (AssessmentQuestion q : chosen) {
+            AssessmentQuestionSelection s = AssessmentQuestionSelection.builder()
+                    .assessment(assessment)
+                    .question(q)
+                    .build();
+            selections.add(s);
+        }
+        selectionRepo.saveAll(selections);
+
         return new StartAssessmentResponse(assessment.getId(), tech.getName(), total, req.getDurationMinutes());
     }
 
@@ -78,18 +98,18 @@ public class AssessmentService {
         Assessment assessment = assessmentRepo.findById(assessmentId).orElseThrow(() -> new ApiException("Assessment not found", HttpStatus.NOT_FOUND));
         if (!Objects.equals(assessment.getUser().getId(), userId)) throw new ApiException("Unauthorized", HttpStatus.UNAUTHORIZED);
 
-        List<AssessmentQuestion> pool = questionRepo.findByTechnology(assessment.getTechnology());
-        // choose same number as assessment.totalQuestions
-        int total = assessment.getTotalQuestions() == null ? 5 : assessment.getTotalQuestions();
-        Collections.shuffle(pool);
-        List<AssessmentQuestion> chosen = pool.stream().limit(total).collect(Collectors.toList());
+        List<AssessmentQuestionSelection> selections = selectionRepo.findByAssessment(assessment);
+        if (selections.isEmpty()) {
+            // Fallback: select at runtime (but ideally startAssessment already selected and persisted)
+            List<AssessmentQuestion> pool = questionRepo.findByTechnology(assessment.getTechnology());
+            Collections.shuffle(pool);
+            selections = pool.stream().limit(assessment.getTotalQuestions()).map(q -> AssessmentQuestionSelection.builder().question(q).assessment(assessment).build()).collect(Collectors.toList());
+        }
 
-        return chosen.stream().map(q -> new QuestionDto(
-                q.getId(),
-                q.getQuestionText(),
-                Arrays.asList(q.getOptions().split("\\|")),
-                q.getSkill().getName()
-        )).collect(Collectors.toList());
+        return selections.stream().map(sel -> {
+            AssessmentQuestion q = sel.getQuestion();
+            return new QuestionDto(q.getId(), q.getQuestionText(), Arrays.asList(q.getOptions().split("\\|")), q.getSkill().getName());
+        }).collect(Collectors.toList());
     }
 
     @Transactional
@@ -98,9 +118,9 @@ public class AssessmentService {
         if (!Objects.equals(assessment.getUser().getId(), userId)) throw new ApiException("Unauthorized", HttpStatus.UNAUTHORIZED);
         if (assessment.getStatus() == com.nexus.assessment.AssessmentStatus.SUBMITTED) throw new ApiException("Assessment already submitted", HttpStatus.BAD_REQUEST);
 
-        // Build map of questions
-        Map<Long, AssessmentQuestion> questionMap = questionRepo.findByTechnology(assessment.getTechnology())
-                .stream().collect(Collectors.toMap(AssessmentQuestion::getId, q -> q));
+        // Use persisted selected questions
+        List<AssessmentQuestionSelection> selections = selectionRepo.findByAssessment(assessment);
+        Map<Long, AssessmentQuestion> questionMap = selections.stream().map(AssessmentQuestionSelection::getQuestion).collect(Collectors.toMap(AssessmentQuestion::getId, q -> q));
 
         int total = assessment.getTotalQuestions() == null ? req.getAnswers().size() : assessment.getTotalQuestions();
         int correct = 0;
@@ -110,7 +130,7 @@ public class AssessmentService {
         List<AssessmentAnswer> savedAnswers = new ArrayList<>();
         for (SubmitAssessmentRequest.Answer a : req.getAnswers()) {
             AssessmentQuestion q = questionMap.get(a.getQuestionId());
-            if (q == null) continue; // ignore unknown question ids
+            if (q == null) continue; // ignore unknown or unselected question ids
             boolean isCorrect = q.getCorrectOption() != null && q.getCorrectOption().equalsIgnoreCase(a.getAnswer());
             if (isCorrect) correct++;
 
@@ -140,8 +160,15 @@ public class AssessmentService {
             double sscore = counts[1] == 0 ? 0.0 : ((double) counts[0] / (double) counts[1]) * 100.0;
             skillScores.put(skillName, sscore);
 
-            // Update user_skills
-            Skill skill = skillRepo.findAll().stream().filter(sk -> sk.getName().equals(skillName)).findFirst().orElse(null);
+            // Update user_skills using skill entity directly
+            Skill skill = null;
+            // find the skill entity among the selected questions
+            for (AssessmentQuestionSelection sel : selections) {
+                if (sel.getQuestion().getSkill().getName().equals(skillName)) {
+                    skill = sel.getQuestion().getSkill();
+                    break;
+                }
+            }
             if (skill == null) continue;
 
             Optional<UserSkill> existing = userSkillRepo.findByUserAndSkill(assessment.getUser(), skill);
@@ -168,6 +195,14 @@ public class AssessmentService {
         assessment.setSubmittedAt(LocalDateTime.now());
         assessment.setStatus(com.nexus.assessment.AssessmentStatus.SUBMITTED);
         assessmentRepo.save(assessment);
+
+        // Extension point: call AI orchestrator for richer analysis and recommendations
+        try {
+            aiOrchestrator.analyzeAssessment(assessment, savedAnswers, skillScores);
+        } catch (Exception ex) {
+            // Swallow exceptions from AI so assessment flow is not blocked; log in real app
+            System.err.println("AI analysis failed: " + ex.getMessage());
+        }
 
         return new SubmitAssessmentResponse(overallScore, skillScores);
     }

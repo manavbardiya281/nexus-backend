@@ -3,6 +3,7 @@ package com.nexus.assessment;
 import com.nexus.assessment.dto.SubmitAssessmentRequest;
 import com.nexus.assessment.entity.Assessment;
 import com.nexus.assessment.entity.AssessmentQuestion;
+import com.nexus.assessment.entity.AssessmentQuestionSelection;
 import com.nexus.assessment.repository.AssessmentQuestionRepository;
 import com.nexus.assessment.repository.AssessmentRepository;
 import com.nexus.assessment.service.AssessmentService;
@@ -14,6 +15,8 @@ import com.nexus.repository.SkillRepository;
 import com.nexus.repository.TechnologyRepository;
 import com.nexus.repository.UserRepository;
 import com.nexus.repository.UserSkillRepository;
+import com.nexus.assessment.repository.AssessmentQuestionSelectionRepository;
+import com.nexus.ai.AiOrchestrator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -33,6 +36,8 @@ public class AssessmentServiceTest {
     private TechnologyRepository techRepo;
     private UserSkillRepository userSkillRepo;
     private SkillRepository skillRepo;
+    private AssessmentQuestionSelectionRepository selectionRepo;
+    private AiOrchestrator aiOrchestrator;
 
     private AssessmentService service;
 
@@ -45,8 +50,10 @@ public class AssessmentServiceTest {
         techRepo = Mockito.mock(TechnologyRepository.class);
         userSkillRepo = Mockito.mock(UserSkillRepository.class);
         skillRepo = Mockito.mock(SkillRepository.class);
+        selectionRepo = Mockito.mock(AssessmentQuestionSelectionRepository.class);
+        aiOrchestrator = Mockito.mock(AiOrchestrator.class);
 
-        service = new AssessmentService(assessmentRepo, questionRepo, answerRepo, userRepo, techRepo, userSkillRepo, skillRepo);
+        service = new AssessmentService(assessmentRepo, questionRepo, answerRepo, selectionRepo, userRepo, techRepo, userSkillRepo, skillRepo, aiOrchestrator);
     }
 
     @Test
@@ -60,8 +67,11 @@ public class AssessmentServiceTest {
         AssessmentQuestion q1 = AssessmentQuestion.builder().id(100L).technology(t).skill(s).questionText("q1").options("A|B").correctOption("A").build();
         AssessmentQuestion q2 = AssessmentQuestion.builder().id(101L).technology(t).skill(s).questionText("q2").options("A|B").correctOption("B").build();
 
+        AssessmentQuestionSelection sel1 = AssessmentQuestionSelection.builder().id(1L).assessment(a).question(q1).build();
+        AssessmentQuestionSelection sel2 = AssessmentQuestionSelection.builder().id(2L).assessment(a).question(q2).build();
+
         when(assessmentRepo.findById(10L)).thenReturn(Optional.of(a));
-        when(questionRepo.findByTechnology(t)).thenReturn(List.of(q1, q2));
+        when(selectionRepo.findByAssessment(a)).thenReturn(List.of(sel1, sel2));
         when(skillRepo.findAll()).thenReturn(List.of(s));
         when(userSkillRepo.findByUserAndSkill(u, s)).thenReturn(Optional.empty());
         when(assessmentRepo.save(any())).thenReturn(a);
@@ -79,5 +89,8 @@ public class AssessmentServiceTest {
 
         // verify userSkillRepo.save was called
         verify(userSkillRepo, times(1)).save(any(UserSkill.class));
+
+        // verify AI orchestrator called
+        verify(aiOrchestrator, times(1)).analyzeAssessment(any(Assessment.class), anyList(), anyMap());
     }
 }
